@@ -1,0 +1,37 @@
+[project]
+name = "merger-tree-gnn"
+version = "0.1.0"
+description = "ML models for merger trees from DREAMS WDM suite"
+readme = "README.md"
+authors = [
+    { email = "ilemleisher@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "h5py>=3.16.0",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "optuna>=5.1.0",
+    "pandas>=3.1.2",
+    "scikit-learn>=1.9.1",
+    "scipy>=1.18.1",
+    "torch>=2.15.0",
+    "torch-geometric>=2.8.1",
+    "xgboost>=3.4.1"
+]
+
+[tool.uv.sources]
+# CUDA build of torch on Linux (the GPU cluster); the default build from PyPI elsewhere.
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[project.scripts]
+merger-tree-gnn = "merger_tree_gnn:main"
+
+[build-system]
+requires = ["uv_build>=0.12.9,<0.13.0"]
+build-backend = "uv_build"
