@@ -1,57 +1,15 @@
 import numpy as np
-import os, optuna, torch, pickle
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader
+import os, torch
 import torch_geometric as torchg
-import torch_scatter as torchs
-import random
-import sys
+from torch_geometric.utils import scatter
 
-# Move to gpu/cpu
-if torch.cuda.is_available():
-    device = torch.device('cuda') #gpu
-else:
-    device = torch.device('cpu')
-print(device)
-
-def split_dataset(dataset, train_size, valid_size, test_size):
-    """
-    This function splits the simulations into training, validation, and testing sets. 
-    The data are split at the simulation level so that the GNN cannot learn part of the parameter space it is tested on.
-    
-    Inputs:
-     - dataset - pytorch_geometric Data objects; one for each simulation
-     - train_size - the fractional proportion of training data (0,1) #most of data goes here, used to train nn
-     - valid_size - the fractional proportion of validation data (0,1) #checking how well the nn is doing
-     - test_size  - the fractional proportion of testing data (0,1) #data that gnn has never seen before, not part of training set. Makes prediction for each graph
-     
-    Returns:
-     - train_dataset - pytorch_geometric Data objects randomly selected to be in the training set
-     - valid_dataset - pytorch_geometric Data objects randomly selected to be in the validation set
-     - test_dataset  - pytorch_geometric Data objects randomly selected to be in the testing set
-    """
-
-    random.seed(5)
-    random.shuffle(dataset)
-    
-    ndata = len(dataset)
-    split_valid = int(np.floor(valid_size * ndata))
-    split_test = split_valid + int(np.floor(test_size * ndata))
-    
-    valid_dataset = dataset[:split_valid]
-    test_dataset = dataset[split_valid:split_test]
-    train_dataset = dataset[split_test:]
-    
-    return train_dataset, valid_dataset, test_dataset
-
-## Hyperparameters
 
 class Hyperparameters():
     """
     This object acts as a container for the hyperparameters that are used during training.
     This object is also used to name files that are stored during training and testing.
     """
-    def __init__(self, lr, wd, nl, hc, ne, name):
+    def __init__(self, lr, wd, nl, hc, ne, name, model_dir="Models", output_dir="Outputs"):
         
         self.learning_rate = lr
         self.weight_decay = wd
@@ -61,6 +19,8 @@ class Hyperparameters():
         self.study_name = name
         self.outmode = 'cosmo'
         self.pred_params = 1
+        self.model_dir = model_dir    # where model weights are saved
+        self.output_dir = output_dir  # where predictions and losses are saved
         
     def __repr__(self):
         return f"lr {self.learning_rate:.2e}; wd {self.weight_decay:.2e}; nl {self.n_layers}; hc {self.hidden_channels}"
@@ -68,7 +28,12 @@ class Hyperparameters():
     def name_model(self):
         return f"{self.study_name}_lr_{self.learning_rate:.2e}_wd_{self.weight_decay:.2e}_nl_{self.n_layers}_hc_{self.hidden_channels}"
 
-## GNN
+    def model_path(self):
+        return os.path.join(self.model_dir, self.name_model())
+
+    def output_path(self, prefix, suffix=".npy"):
+        return os.path.join(self.output_dir, f"{prefix}_{self.name_model()}{suffix}")
+
 
 class EdgeModel(torch.nn.Module):
     def __init__(self, node_in, node_out, edge_in, edge_out, hid_channels, residuals=True, norm=False):
@@ -116,9 +81,9 @@ class NodeModel(torch.nn.Module):
         out = edge_attr
 
         # Multipooling layer
-        out1 = torchs.scatter_add(out, col, dim=0, dim_size=x.size(0))
-        out2 = torchs.scatter_max(out, col, dim=0, dim_size=x.size(0))[0]
-        out3 = torchs.scatter_mean(out, col, dim=0, dim_size=x.size(0))
+        out1 = scatter(out, col, dim=0, dim_size=x.size(0), reduce='sum')
+        out2 = scatter(out, col, dim=0, dim_size=x.size(0), reduce='max')
+        out3 = scatter(out, col, dim=0, dim_size=x.size(0), reduce='mean')
         out = torch.cat([x, out1, out2, out3, u[batch]], dim=1)
 
         out = self.node_mlp(out)
@@ -136,7 +101,7 @@ class GNN(torch.nn.Module):
 
         # Number of input node features (0 if only_positions is used)
         node_in = node_features
-        # Input edge features: |p_i-p_j|, p_i*p_j, p_i*(p_i-p_j)
+        # Input edge features
         edge_in = 3
         node_out = hidden_channels
         edge_out = hidden_channels
@@ -192,7 +157,7 @@ class GNN(torch.nn.Module):
 
         return out
 
-def train_model(model, train_loader, valid_loader, hparams):
+def train_model(model, train_loader, valid_loader, hparams, device):
     """
     This is the main loop for training the GNN. For each epoch, the GNN is given data from the training set to update its parameters and is then tested on the validation set to see if the model has improved.
     If the model has improved, the GNN is saved in a file which can be reloaded later.
@@ -210,14 +175,14 @@ def train_model(model, train_loader, valid_loader, hparams):
     valid_loss_min, err_min = 1000., 1000.
     
     for epoch in range(1, hparams.n_epochs+1):
-        train_loss = train(train_loader, model, hparams, optimizer, scheduler)
-        valid_loss, err = test(valid_loader, model, hparams)
+        train_loss = train(train_loader, model, hparams, optimizer, scheduler, device)
+        valid_loss, err = test(valid_loader, model, hparams, device)
         train_losses.append(train_loss)
         valid_losses.append(valid_loss)
 
         # Save model if it has improved
         if valid_loss <= valid_loss_min:
-            torch.save(model.state_dict(), "Models/"+hparams.name_model())
+            torch.save(model.state_dict(), hparams.model_path())
             valid_loss_min = valid_loss
             err_min = err
             print(f"Epoch {epoch:03d} Train loss {train_loss:.2e} Valid loss {valid_loss:.2e} Error: {err:.2e} (B)")
@@ -226,7 +191,7 @@ def train_model(model, train_loader, valid_loader, hparams):
             
     return train_losses, valid_losses
 
-def train(loader, model, hparams, optimizer, scheduler):
+def train(loader, model, hparams, optimizer, scheduler, device):
     """
     This function loops over all data in the training dataset, calculates the loss, and updates the GNN parameters appropriately.
     
@@ -264,7 +229,7 @@ def train(loader, model, hparams, optimizer, scheduler):
 
     return loss_tot/len(loader)
 
-def test(loader, model, hparams):
+def test(loader, model, hparams, device):
     """
     This function loops over all data in the given (validation or testing) dataset and calculates the loss. 
     The parameters of the model are not updated in this function.
@@ -311,121 +276,8 @@ def test(loader, model, hparams):
                 
     
     # Save true values and predictions
-    np.save("Outputs/trues_"+hparams.name_model()+".npy",trueparams)
-    np.save("Outputs/outputs_"+hparams.name_model()+".npy",outparams)
-    np.save("Outputs/errors_"+hparams.name_model()+".npy",outerrparams)
+    np.save(hparams.output_path("trues"), trueparams)
+    np.save(hparams.output_path("outputs"), outparams)
+    np.save(hparams.output_path("errors"), outerrparams)
 
     return loss_tot/len(loader), np.array(errs).mean(axis=0)
-
-def objective(trial):
-    """
-    This function is given to optuna to tune hyperparameters. Given the current trial, optuna will suggest new hyperparameters for this training session.
-    
-    Inputs
-     - trial - an optuna object containing information on the current training session
-     
-    Returns
-     - test_loss - the log loss from the testing dataset, used to compare trials and choose hyperparameters
-    """
-    hparams.learning_rate = trial.suggest_float("learning_rate", 1e-7, 1e-3, log=True)
-    hparams.weight_decay = trial.suggest_float("weight_decay", 1e-9, 1e-6, log=True)
-    hparams.n_layers = trial.suggest_int("n_layers", 1, 5)
-    hparams.hidden_channels = trial.suggest_categorical("hidden_channels", [64, 128, 256, 512])
-        
-    model = GNN(node_features=dataset[0].x.shape[1],
-            n_layers=hparams.n_layers,
-            hidden_channels=hparams.hidden_channels,
-            dim_out=len(prediction)*2,
-            only_positions=False)
-    
-    if torch.cuda.is_available():
-        device = torch.device('cuda') #gpu
-    else:
-        device = torch.device('cpu')
-    model.to(device)
-        
-    train_data, valid_data, test_data = split_dataset(dataset, train_size, valid_size, test_size)
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
-    valid_loader = DataLoader(valid_data, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=True)
-    
-    train_losses, valid_losses = train_model(model, train_loader, valid_loader, hparams)
-    
-    np.save(f"Outputs/train_loss_{hparams.name_model()}", train_losses)
-    np.save(f"Outputs/valid_loss_{hparams.name_model()}", valid_losses)
-    
-    state_dict = torch.load("Models/"+hparams.name_model(), map_location=device)
-    model.load_state_dict(state_dict)
-    
-    test_loss, err = test(test_loader, model, hparams)
-    
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    
-    return test_loss
-
-if __name__ == "__main__":
-    
-    with open(sys.argv[1], 'rb') as f:
-        dataset = pickle.load(f)
-    
-    train_size = 0.8
-    valid_size = 0.1
-    test_size  = 0.1
-    batch_size = 32
-    
-    train_data, valid_data, test_data = split_dataset(dataset, train_size, valid_size, test_size)
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True) 
-    valid_loader = DataLoader(valid_data, batch_size=batch_size, shuffle=True)
-    test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=True)
-    
-    name = "test_gnn"          #name that files will be saved as. Should be different for every unique GNN that you train
-    boxes = range(1024)        #which simulations you include
-    prediction = [0]   
-    
-    # Initial hyperparameters. Choice doesn't matter much since they will be tuned anyways
-    lr = 7e-4      #learning rate
-    wd = 2e-8      #weight decay
-    nl = 2         #number of layers
-    hc = 512       #hidden channels (power of 2)
-    n_epochs = 1000  #number of epochs
-    hparams = Hyperparameters(lr, wd, nl, hc, n_epochs, name)
-
-    os.makedirs("Models", exist_ok=True)
-    os.makedirs("Outputs", exist_ok=True)
-    os.makedirs("Databases", exist_ok=True)
-    
-    # Create GNN with the on hyperparameters
-    model = GNN(node_features=dataset[0].x.shape[1],
-                n_layers=hparams.n_layers,
-                hidden_channels=hparams.hidden_channels,
-                dim_out=len(prediction)*2,
-                only_positions=False)
-
-    model.to(device)
-
-    # Initial training
-    train_losses, valid_losses = train_model(model, train_loader, valid_loader, hparams)
-    
-    state_dict = torch.load("Models/"+hparams.name_model(), map_location=device)
-    model.load_state_dict(state_dict)
-    
-    test_loss, err = test(test_loader, model, hparams)
-    valid_loss = np.min(valid_losses)
-    train_loss = train_losses[np.argmin(valid_losses)]
-    print(train_loss, valid_loss, test_loss)
-        
-    # Hyperparameter tuning: multiple trials
-    storage = f"sqlite:///{os.getcwd()}/Databases/optuna_{name}"
-    n_trials = 50
-    sampler = optuna.samplers.TPESampler(n_startup_trials=n_trials//3)
-    study = optuna.create_study(study_name=name, sampler=sampler, storage=storage, load_if_exists=True)
-    
-    study.optimize(objective, n_trials, gc_after_trial=True)
-    
-    trials = study.trials
-    losses = [el.value for el in trials]
-    print([x for x in losses if x != None])
-    best_idx = np.argsort([x for x in losses if x != None])[0]
-    best_trial = trials[best_idx]
-    print(best_trial) # Prints the best trial after hyperparameter tuning

@@ -1,10 +1,19 @@
-import os, sys
 import numpy as np
 import matplotlib as mpl
 mpl.use('agg')
-import matplotlib.pyplot as plt
 import h5py
-from scipy.spatial import KDTree
+
+
+# Boxes with corrupted data (as of 11/25). Their rows have been removed from
+# WDM_TNG_MW_SB4_parameters.txt, so parameter row k belongs to the k-th box not in this list.
+CORRUPTED_BOXES = [1, 2, 4, 5, 6, 9, 10, 11, 14, 17, 18, 19, 20, 21, 30, 42, 88]
+
+
+def param_row(box):
+    """Row of WDM_TNG_MW_SB4_parameters.txt that holds the parameters of `box`."""
+    if box in CORRUPTED_BOXES:
+        raise ValueError(f"Box {box} is corrupted and has no row in the parameter file")
+    return box - sum(b < box for b in CORRUPTED_BOXES)
 
 def get_MW_idx(cat, h=0.6909, tree=False):
     """
@@ -91,7 +100,7 @@ def load_group_data(path, keys):
                 cat[key] = np.array(ofile[f'Subhalo/{key}'])
     return cat
 
-def get_galaxy_data_group_only(group_cat, fof_idx=-1, sub_idx=-1):
+def get_galaxy_data_group_only(part_cat, group_cat, fof_idx=-1, sub_idx=-1):
     """
     Given particle and group catalogs, return a new catalog that only contains data for a specified galaxy.
     If fof_idx is given but sub_idx is not, data for the FOF group and all satellites are returned
@@ -202,28 +211,6 @@ def get_scf(datadir, snapnr, box_to_process):
     with h5py.File(datadir+f'box_{box_to_process}/'+'snap_'+str(snapnr).zfill(3)+'.hdf5', 'r') as f:
         scf=f['Header'].attrs['Time']
     return scf
-
-def get_params(file):
-    """
-    This function reads in the simulation parameters for all DREAMS sims and converts them into physical units
-    
-    Inputs
-     - file - absolute or relative path to the file containing all simulation parameters
-     
-    Returns
-     - params - an Nx4 ndarray with the following parameters
-                index 0 - Omega_m
-                index 1 - Sigma_8
-                index 2 - SN1 (ew) wind energy
-                index 3 - SN2 (kw) wind velocity
-                index 4 - AGN1 (BHFF) black hole feedback factor
-    """
-    sample = np.loadtxt(file)
-        
-    fiducial = np.array([1,1,3.6,7.4,.1]) #fiducial TNG values
-    params = sample * fiducial
-    
-    return params
 
 def fibonacci_sphere(samples, r):
     """
@@ -381,5 +368,93 @@ def load_particle_single(path, keys, part_types, subset=None, float32=False):
 
     return cat
 
-if __name__ == "__main__":
-    print('Hello World')
+
+def get_params(file):
+    """
+    This function reads in the simulation parameters for all DREAMS sims and converts them into physical units
+    
+    Inputs
+     - file - absolute or relative path to the file containing all simulation parameters
+     
+    Returns
+     - params - an Nx4 ndarray with the following parameters
+                index 0 - WDM particle mass [keV]
+                index 1 - SN1 (ew) wind energy
+                index 2 - SN2 (kw) wind velocity
+                index 3 - AGN1 (BHFF) black hole feedback factor
+    """
+    sample = np.loadtxt(file)
+    
+    fiducial = np.array([1,3.6,7.4,.1]) #fiducial TNG values
+    params = sample * fiducial
+    params[:,0] = 1/params[:,0]
+    
+    return params
+
+
+def norm_params(params):
+    """
+    This function normalizes the four simulation parameters (WDN, SN1, SN2, AGN).
+    
+    Inputs
+     - params - an Nx4 array of simulation parameters
+    
+    Results
+     - nparams - same as the input but now normalized and linearly sampled between 0 and 1
+    """
+    nparams = params / np.array([1, 3.6, 7.4, .1])
+    nparams[:,0] = 1/nparams[:,0]
+    
+    nparams[:,1:] = np.log10(nparams[:,1:])
+
+    minimum = np.array([1/30, np.log10(0.25), np.log10(0.5), np.log10(0.25)])
+    maximum = np.array([1/1.8, np.log10(4.0), np.log10(2.0), np.log10(4.0)])
+
+    nparams = (nparams - minimum)/(maximum - minimum)
+
+    return nparams
+
+
+def denormalize(true, pred, err, type="WDM"):
+    """
+    This function denormalizes the results from the trained GNN which predicts the parameter values
+    
+    Inputs
+     - true - the correct parameter values from the simulation
+     - pred - the predicted parameter values from the GNN
+     - err  - the predicted parameter values from the GNN
+     
+    Returns
+     - ntrue - the denormalized true array
+     - npred - the denormalized pred array
+     - nerr  - the denormalized err array
+    """
+    if type == "WDM":
+        mi = 1/30
+        ma = 1/1.8
+        ntrue = mi + true*(ma - mi)
+        npred = mi + pred*(ma - mi)
+        nerr = err*(ma-mi)
+
+    elif type == "SN1":
+        mi = np.log10(0.25)
+        ma = np.log10(4.0)
+        ntrue = mi + true*(ma - mi)
+        npred = mi + pred*(ma - mi)
+        nerr = err*(ma-mi)
+        
+    elif type == "SN2":
+        mi = np.log10(0.5)
+        ma = np.log10(2.0)
+        ntrue = mi + true*(ma - mi)
+        npred = mi + pred*(ma - mi)
+        nerr = err*(ma-mi)
+        
+    elif type == "AGN":
+        mi = np.log10(0.25)
+        ma = np.log10(4.0)
+        ntrue = mi + true*(ma - mi)
+        npred = mi + pred*(ma - mi)
+        nerr = err*(ma-mi)
+    
+    return ntrue, npred, nerr
